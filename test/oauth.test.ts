@@ -11,7 +11,8 @@ const host = { Host: 'mcp.example' };
 const resource = 'https://mcp.example/mcp';
 const redirect = 'https://client.example/callback';
 function setup() {
-  const store = sqliteStore(createClient({ url: ':memory:' }), opaque());
+  const db = createClient({ url: ':memory:' });
+  const store = sqliteStore(db, opaque());
   const provider = new WynncraftOAuthProvider(
     {
       publicUrl: 'https://mcp.example',
@@ -40,7 +41,7 @@ function setup() {
       return Response.json({ account: authorization });
     },
   });
-  return { app, provider, store, seen };
+  return { app, provider, store, seen, db };
 }
 async function register(app: ReturnType<typeof createApp>) {
   const result = await request(app)
@@ -483,7 +484,7 @@ test('revocation of either token stops refresh and access', async () => {
 });
 
 test('parallel refresh and lost responses return the same pair only during the retry window', async (t) => {
-  const { app, provider, store } = setup();
+  const { app, provider, store, db } = setup();
   const client = await register(app);
   const auth = await authorize(app, client);
   const code = await consent(app, auth, await callback(app, auth, 'alice'));
@@ -499,9 +500,11 @@ test('parallel refresh and lost responses return the same pair only during the r
   assert.deepEqual(a, b);
   await provider.verifyAccessToken(original.access_token);
   await provider.verifyAccessToken(a.access_token);
-  elapsed = 9000;
-  assert.deepEqual(await refresh(), { ...a, expires_in: 86400 - 9 });
-  elapsed = 10000;
+  // Simulate five seconds waiting for the writer, then nine seconds since the update.
+  elapsed = 14000;
+  await db.execute("UPDATE oauth SET rotated_at=unixepoch('subsec')-9 WHERE version=1");
+  assert.deepEqual(await refresh(), { ...a, expires_in: 86400 - 14 });
+  await db.execute("UPDATE oauth SET rotated_at=unixepoch('subsec')-10 WHERE version=1");
   await assert.rejects(refresh());
   await assert.rejects(provider.verifyAccessToken(a.access_token));
   await assert.rejects(provider.verifyAccessToken(original.access_token));

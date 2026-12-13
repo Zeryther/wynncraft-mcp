@@ -35,7 +35,7 @@ export function sqliteStore(db: Client, encryptionKey: string) {
     return (ready ??= db
       .batch(
         [
-          'CREATE TABLE IF NOT EXISTS oauth (id TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0)',
+          'CREATE TABLE IF NOT EXISTS oauth (id TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, rotated_at REAL)',
           'CREATE INDEX IF NOT EXISTS oauth_expiry ON oauth(expires)',
         ],
         'write',
@@ -55,6 +55,15 @@ export function sqliteStore(db: Client, encryptionKey: string) {
         [id],
       );
       return open<T>(rows[0]?.value ?? null, id);
+    },
+    // Use the writer's clock for both the update and the retry check.
+    async readRotation<T>(id: string, windowSeconds: number) {
+      await initialize();
+      const { rows } = await db.execute(
+        "SELECT value, rotated_at > unixepoch('subsec') - ? AS recent FROM oauth WHERE id=? AND expires>unixepoch()",
+        [windowSeconds, id],
+      );
+      return { value: open<T>(rows[0]?.value ?? null, id), recent: rows[0]?.recent === 1 };
     },
     async take<T>(id: string) {
       await initialize();
@@ -92,7 +101,7 @@ export function sqliteStore(db: Client, encryptionKey: string) {
         [
           cleanup,
           {
-            sql: 'UPDATE oauth SET value=?, expires=unixepoch()+?, version=version+1 WHERE id=? AND version=? AND expires>unixepoch()',
+            sql: "UPDATE oauth SET value=?, expires=unixepoch()+?, version=version+1, rotated_at=unixepoch('subsec') WHERE id=? AND version=? AND expires>unixepoch()",
             args: [seal(value, id), ttl, id, version],
           },
         ],

@@ -51,10 +51,10 @@ type Credential = {
   resource: string;
   expiresAt: number;
   previousExpiry?: number;
-  retryUntil: number;
   seed: string;
   generation: number;
 };
+const RETRY_SECONDS = 10;
 const CLIENT_TTL = 30 * 24 * 60 * 60;
 const REFRESH_TTL = 15 * 24 * 60 * 60;
 function refreshToken(family: string, seed: string, generation: number) {
@@ -355,30 +355,36 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
   private async issue(
     client: OAuthClientInformationFull,
     family: string,
-    grant: Omit<Credential, 'retryUntil' | 'expiresAt'>,
+    grant: Omit<Credential, 'expiresAt'>,
   ): Promise<OAuthTokens> {
     if (!(await this.store.touch(`client:${digest(client.client_id)}`, CLIENT_TTL)))
       throw new InvalidGrantError('Client expired');
     const credential: Credential = {
       ...grant,
-      retryUntil: Date.now() + 10000,
       expiresAt: Math.floor(Date.now() / 1000) + TOKEN_TTL,
     };
     const id = 'family:' + digest(family);
     if (grant.generation === 0) await this.store.put(id, credential, REFRESH_TTL);
     else if (!(await this.store.rotate(id, grant.generation - 1, credential, REFRESH_TTL))) {
       // A parallel request may have won. Only return the committed replacement.
-      const current = await this.store.get<Credential>(id);
+      const { value: current, recent } = await this.store.readRotation<Credential>(
+        id,
+        RETRY_SECONDS,
+      );
       if (!current || current.seed !== grant.seed)
         throw new InvalidGrantError('Refresh token revoked');
-      return this.retryRefresh(family, current, grant.generation - 1);
+      return this.retryRefresh(family, current, grant.generation - 1, recent);
     }
     return tokenPair(family, credential);
   }
 
-  private async retryRefresh(family: string, current: Credential, generation: number) {
-    if (generation === current.generation - 1 && Date.now() < current.retryUntil)
-      return tokenPair(family, current);
+  private async retryRefresh(
+    family: string,
+    current: Credential,
+    generation: number,
+    recent: boolean,
+  ) {
+    if (generation === current.generation - 1 && recent) return tokenPair(family, current);
     await this.store.delete('family:' + digest(family));
     throw new InvalidGrantError('Refresh token already used');
   }
@@ -393,7 +399,10 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
       throw new InvalidScopeError('Invalid refresh scope');
     const [family = '', version = ''] = token.split('.');
     const id = 'family:' + digest(family);
-    const credential = await this.store.get<Credential>(id);
+    const { value: credential, recent } = await this.store.readRotation<Credential>(
+      id,
+      RETRY_SECONDS,
+    );
     const generation = Number(version);
     if (
       !credential ||
@@ -405,7 +414,7 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
     )
       throw new InvalidGrantError('Invalid refresh token');
     if (generation !== credential.generation)
-      return this.retryRefresh(family, credential, generation);
+      return this.retryRefresh(family, credential, generation, recent);
     return this.issue(client, family, {
       ...credential,
       previousExpiry: credential.expiresAt,
@@ -439,14 +448,17 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest) {
     const family = request.token.split('.')[0]!;
     const id = 'family:' + digest(family);
-    const credential = await this.store.get<Credential>(id);
+    const { value: credential, recent } = await this.store.readRotation<Credential>(
+      id,
+      RETRY_SECONDS,
+    );
     if (
       credential?.clientId === client.client_id &&
       credential.resource === this.resource &&
       (accessExpiry(request.token, credential) > Date.now() / 1000 ||
         matches(request.token, refreshToken(family, credential.seed, credential.generation)) ||
         (credential.generation > 0 &&
-          Date.now() < credential.retryUntil &&
+          recent &&
           matches(request.token, refreshToken(family, credential.seed, credential.generation - 1))))
     )
       await this.store.delete(id);
