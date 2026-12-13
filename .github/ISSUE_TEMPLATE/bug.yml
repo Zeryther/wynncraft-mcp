@@ -4,7 +4,7 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: Do not include tokens, client secrets, cookies, Redis credentials, or private player data.
+      value: Do not include tokens, client secrets, cookies, database credentials, or private player data.
   - type: textarea
     id: reproduce
     attributes:

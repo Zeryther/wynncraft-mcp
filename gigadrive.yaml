@@ -1,4 +1,7 @@
 version: 4
+services:
+  databases:
+    oauth: null
 functions:
   dist/index.js:
     runtime: node-22

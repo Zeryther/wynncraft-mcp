@@ -8,25 +8,8 @@ import { join } from 'node:path';
 import { createApp } from '../../src/app.js';
 import { loadConfig } from '../../src/config.js';
 import { WynncraftOAuthProvider } from '../../src/oauth.js';
-import { digest, opaque, type Store } from '../../src/store.js';
-
-const values = new Map<string, unknown>();
-const store: Store = {
-  async get<T>(key: string) {
-    return values.get(key) as T | undefined;
-  },
-  async take<T>(key: string) {
-    const value = values.get(key);
-    values.delete(key);
-    return value as T | undefined;
-  },
-  async put(key, value) {
-    values.set(key, JSON.parse(JSON.stringify(value)));
-  },
-  async delete(key) {
-    values.delete(key);
-  },
-};
+import { createClient } from '@libsql/client';
+import { digest, opaque, sqliteStore } from '../../src/store.js';
 
 test('a real browser completes consent and follows a cross-origin callback', async ({
   page,
@@ -74,7 +57,7 @@ test('a real browser completes consent and follows a cross-origin callback', asy
       clientId: 'wynn-browser-app',
       scopes: ['identify'],
     },
-    store,
+    sqliteStore(createClient({ url: ':memory:' }), opaque()),
     async () => Response.json({ access_token: 'private-token', scope: 'identify' }),
   );
   server.on(

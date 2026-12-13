@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Request, Response, Express } from 'express';
 import express from 'express';
 import type {
@@ -15,7 +16,6 @@ import {
   InvalidTokenError,
   InvalidRequestError,
   InvalidScopeError,
-  UnsupportedGrantTypeError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import {
   mcpAuthRouter,
@@ -45,7 +45,58 @@ type Grant = {
   upstreamToken: string;
   scopes: string[];
 };
-type Credential = { clientId: string; upstreamToken: string; resource: string; expiresAt: number };
+type Credential = {
+  clientId: string;
+  upstreamToken: string;
+  resource: string;
+  expiresAt: number;
+  previousExpiry?: number;
+  seed: string;
+  generation: number;
+};
+const RETRY_SECONDS = 10;
+const CLIENT_TTL = 30 * 24 * 60 * 60;
+const REFRESH_TTL = 15 * 24 * 60 * 60;
+function refreshToken(family: string, seed: string, generation: number) {
+  const payload = family + '.' + generation;
+  return payload + '.' + createHmac('sha256', seed).update(payload).digest('base64url');
+}
+// Domain separation keeps an access token distinct from a signed refresh token.
+// Derive the same pair on a short retry without persisting bearer tokens.
+function accessToken(family: string, seed: string, generation: number) {
+  return (
+    family +
+    '.' +
+    createHmac('sha256', seed)
+      .update('access:' + family + '.' + generation)
+      .digest('base64url')
+  );
+}
+function accessExpiry(token: string, credential: Credential) {
+  const family = token.split('.')[0]!;
+  if (matches(token, accessToken(family, credential.seed, credential.generation)))
+    return credential.expiresAt;
+  if (
+    credential.previousExpiry &&
+    matches(token, accessToken(family, credential.seed, credential.generation - 1))
+  )
+    return credential.previousExpiry;
+  return 0;
+}
+function tokenPair(family: string, credential: Credential): OAuthTokens {
+  return {
+    access_token: accessToken(family, credential.seed, credential.generation),
+    refresh_token: refreshToken(family, credential.seed, credential.generation),
+    token_type: 'Bearer',
+    expires_in: credential.expiresAt - Math.floor(Date.now() / 1000),
+    scope: 'wynncraft:read',
+  };
+}
+function matches(a: string, b: string) {
+  const actual = Buffer.from(a),
+    expected = Buffer.from(b);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 const TOKEN_TTL = 24 * 60 * 60;
 const COOKIE = '__Host-wynncraft_oauth';
 export const PUBLIC_METADATA_CACHE = 'public, max-age=60, s-maxage=300, stale-while-revalidate=60';
@@ -95,12 +146,12 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
           client_id: opaque(),
           client_id_issued_at: Math.floor(Date.now() / 1000),
           token_endpoint_auth_method: 'none',
-          grant_types: ['authorization_code'],
+          grant_types: ['authorization_code', 'refresh_token'],
           response_types: ['code'],
         };
         delete client.client_secret;
         delete client.client_secret_expires_at;
-        await store.put(`client:${digest(client.client_id)}`, client, 30 * 24 * 60 * 60);
+        await store.put(`client:${digest(client.client_id)}`, client, CLIENT_TTL);
         return client;
       },
     };
@@ -292,57 +343,129 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError('Code binding mismatch');
     if (!(await this.store.take(`code:${digest(code)}`)))
       throw new InvalidGrantError('Authorization code already used');
-    const token = opaque();
-    await this.store.put(
-      `token:${digest(token)}`,
-      {
-        clientId: client.client_id,
-        upstreamToken: grant.upstreamToken,
-        resource: grant.resource,
-        expiresAt: Math.floor(Date.now() / 1000) + TOKEN_TTL,
-      },
-      TOKEN_TTL,
-    );
-    return {
-      access_token: token,
-      token_type: 'Bearer',
-      expires_in: TOKEN_TTL,
-      scope: 'wynncraft:read',
+    return this.issue(client, opaque(), {
+      clientId: client.client_id,
+      resource: grant.resource,
+      upstreamToken: grant.upstreamToken,
+      seed: opaque(),
+      generation: 0,
+    });
+  }
+
+  private async issue(
+    client: OAuthClientInformationFull,
+    family: string,
+    grant: Omit<Credential, 'expiresAt'>,
+  ): Promise<OAuthTokens> {
+    if (!(await this.store.touch(`client:${digest(client.client_id)}`, CLIENT_TTL)))
+      throw new InvalidGrantError('Client expired');
+    const credential: Credential = {
+      ...grant,
+      expiresAt: Math.floor(Date.now() / 1000) + TOKEN_TTL,
     };
+    const id = 'family:' + digest(family);
+    if (grant.generation === 0) await this.store.put(id, credential, REFRESH_TTL);
+    else if (!(await this.store.rotate(id, grant.generation - 1, credential, REFRESH_TTL))) {
+      // A parallel request may have won. Only return the committed replacement.
+      const { value: current, recent } = await this.store.readRotation<Credential>(
+        id,
+        RETRY_SECONDS,
+      );
+      if (!current || current.seed !== grant.seed)
+        throw new InvalidGrantError('Refresh token revoked');
+      return this.retryRefresh(family, current, grant.generation - 1, recent);
+    }
+    return tokenPair(family, credential);
   }
-  async exchangeRefreshToken(): Promise<OAuthTokens> {
-    throw new UnsupportedGrantTypeError('Reauthorize when the MCP access token expires');
+
+  private async retryRefresh(
+    family: string,
+    current: Credential,
+    generation: number,
+    recent: boolean,
+  ) {
+    if (generation === current.generation - 1 && recent) return tokenPair(family, current);
+    await this.store.delete('family:' + digest(family));
+    throw new InvalidGrantError('Refresh token already used');
   }
-  async credential(token: string) {
-    const credential = await this.store.get<Credential>(`token:${digest(token)}`);
+
+  async exchangeRefreshToken(
+    client: OAuthClientInformationFull,
+    token: string,
+    scopes?: string[],
+    resource?: URL,
+  ): Promise<OAuthTokens> {
+    if (scopes && (scopes.length !== 1 || scopes[0] !== 'wynncraft:read'))
+      throw new InvalidScopeError('Invalid refresh scope');
+    const [family = '', version = ''] = token.split('.');
+    const id = 'family:' + digest(family);
+    const { value: credential, recent } = await this.store.readRotation<Credential>(
+      id,
+      RETRY_SECONDS,
+    );
+    const generation = Number(version);
     if (
       !credential ||
+      credential.clientId !== client.client_id ||
       credential.resource !== this.resource ||
-      credential.expiresAt <= Date.now() / 1000
+      (resource && resource.href !== this.resource) ||
+      !Number.isSafeInteger(generation) ||
+      !matches(token, refreshToken(family, credential.seed, generation))
     )
-      throw new InvalidTokenError('Token invalid or expired');
-    return credential;
+      throw new InvalidGrantError('Invalid refresh token');
+    if (generation !== credential.generation)
+      return this.retryRefresh(family, credential, generation, recent);
+    return this.issue(client, family, {
+      ...credential,
+      previousExpiry: credential.expiresAt,
+      generation: generation + 1,
+    });
   }
+
+  private readonly verified = new WeakMap<AuthInfo, string>();
+  upstreamToken(auth: AuthInfo) {
+    const token = this.verified.get(auth);
+    if (!token) throw new InvalidTokenError('Missing verified credential');
+    return token;
+  }
+
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const credential = await this.credential(token);
-    return {
+    const credential = await this.store.get<Credential>('family:' + digest(token.split('.')[0]!));
+    if (!credential || credential.resource !== this.resource)
+      throw new InvalidTokenError('Token invalid or expired');
+    const expiresAt = accessExpiry(token, credential);
+    if (expiresAt <= Date.now() / 1000) throw new InvalidTokenError('Token invalid or expired');
+    const auth = {
       token,
       clientId: credential.clientId,
       scopes: ['wynncraft:read'],
-      expiresAt: credential.expiresAt,
+      expiresAt,
       resource: new URL(credential.resource),
     };
+    this.verified.set(auth, credential.upstreamToken);
+    return auth;
   }
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest) {
-    const credential = await this.store.get<Credential>(`token:${digest(request.token)}`);
-    if (credential?.clientId === client.client_id)
-      await this.store.delete(`token:${digest(request.token)}`);
+    const family = request.token.split('.')[0]!;
+    const id = 'family:' + digest(family);
+    const { value: credential, recent } = await this.store.readRotation<Credential>(
+      id,
+      RETRY_SECONDS,
+    );
+    if (
+      credential?.clientId === client.client_id &&
+      credential.resource === this.resource &&
+      (accessExpiry(request.token, credential) > Date.now() / 1000 ||
+        matches(request.token, refreshToken(family, credential.seed, credential.generation)) ||
+        (credential.generation > 0 &&
+          recent &&
+          matches(request.token, refreshToken(family, credential.seed, credential.generation - 1))))
+    )
+      await this.store.delete(id);
   }
 }
 
 export function installOAuth(app: Express, provider: WynncraftOAuthProvider) {
-  // The SDK defaults advertise refresh tokens and confidential clients. This bridge
-  // deliberately implements only public PKCE clients and authorization-code grants.
   const metadata = createOAuthMetadata({
     provider,
     issuerUrl: new URL(provider.config.publicUrl),
@@ -351,7 +474,7 @@ export function installOAuth(app: Express, provider: WynncraftOAuthProvider) {
   const issuer = new URL(provider.config.publicUrl).href;
   const authorizationMetadata = {
     ...metadata,
-    grant_types_supported: ['authorization_code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
     token_endpoint_auth_methods_supported: ['none'],
     revocation_endpoint_auth_methods_supported: ['none'],
     authorization_response_iss_parameter_supported: true,

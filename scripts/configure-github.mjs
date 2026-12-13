@@ -60,7 +60,7 @@ console.log(
   'Restricted Actions to GitHub-owned actions pinned by SHA, read-only defaults, and no bot review approvals.',
 );
 api('PUT', `${base}/topics`, {
-  names: ['wynncraft', 'mcp', 'model-context-protocol', 'typescript', 'oauth', 'upstash'],
+  names: ['wynncraft', 'mcp', 'model-context-protocol', 'typescript', 'oauth', 'sqlite'],
 });
 for (const [name, color, description] of [
   ['dependencies', '0366d6', 'Dependency updates'],

@@ -8,8 +8,7 @@ export type Config = {
   token?: string;
   wynnventoryApiKey?: string;
   oauth?: OAuthConfig & {
-    redisUrl?: string;
-    upstash?: { url: string; token: string };
+    database: { url: string; authToken: string };
     encryptionKey: string;
   };
   trustProxyHops?: number;
@@ -73,13 +72,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       );
     for (const key of ['OAUTH_ENCRYPTION_KEY'])
       if (!env[key]) throw new Error(`${key} is required for hosted OAuth`);
+    const databaseUrl = env.GIGADRIVE_DATABASE_OAUTH_URL;
+    const authToken = env.GIGADRIVE_DATABASE_OAUTH_TOKEN;
+    if (!databaseUrl || !authToken || !databaseUrl.startsWith('https://'))
+      throw new Error(
+        'Hosted OAuth requires GIGADRIVE_DATABASE_OAUTH_URL (HTTPS) and GIGADRIVE_DATABASE_OAUTH_TOKEN',
+      );
     config.oauth = {
       publicUrl: url.origin,
       clientId: env.WYNNCRAFT_OAUTH_CLIENT_ID,
-      ...(env.REDIS_URL ? { redisUrl: env.REDIS_URL } : {}),
-      ...(env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN
-        ? { upstash: { url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN } }
-        : {}),
+      database: { url: databaseUrl, authToken },
       encryptionKey: env.OAUTH_ENCRYPTION_KEY!,
       scopes: (
         env.WYNNCRAFT_OAUTH_SCOPES ??
@@ -91,12 +93,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         ? { clientSecret: env.WYNNCRAFT_OAUTH_CLIENT_SECRET }
         : {}),
     };
-    if (!config.oauth.upstash && !config.oauth.redisUrl)
-      throw new Error(
-        'Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN (or REDIS_URL) for hosted OAuth',
-      );
-    if (config.oauth.upstash && config.oauth.redisUrl)
-      throw new Error('Choose Upstash REST or REDIS_URL, not both');
     if (!config.oauth.scopes.includes('identify'))
       throw new Error('OAuth scopes must include identify');
   } else if (token && !apiKey && env.WYNNCRAFT_TOKEN_PUBLIC_MODE !== 'true') {

@@ -11,7 +11,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-Set `TEST_REDIS_URL` to an isolated Redis 6.2+ instance to run the storage integration test. CI provides a disposable Redis container. Never point tests at a production database: the integration test deliberately kills other Redis connections.
+Storage tests use temporary SQLite databases and need no external credentials.
 
 OAuth changes should include browser, replay-resistance and account-isolation coverage. Tool schemas are generated from the official Wynncraft OpenAPI specification with `npm run api:update`; do not edit `src/operations.json` by hand.
 

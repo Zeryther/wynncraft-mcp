@@ -25,7 +25,7 @@ await probe('resource metadata', '/.well-known/oauth-protected-resource/mcp', {}
 await probe('authorization metadata', '/.well-known/oauth-authorization-server', {}, (r, b) => {
   assert.equal(r.status, 200);
   assert.ok(b.code_challenge_methods_supported.includes('S256'));
-  assert.deepEqual(b.grant_types_supported, ['authorization_code']);
+  assert.deepEqual(b.grant_types_supported, ['authorization_code', 'refresh_token']);
   assert.equal(b.authorization_response_iss_parameter_supported, true);
 });
 await probe(

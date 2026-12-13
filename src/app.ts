@@ -4,7 +4,8 @@ import { rateLimit } from 'express-rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createMcpServer } from './mcp.js';
 import { type Config } from './config.js';
-import { encryptedStore, upstashStore } from './store.js';
+import { createClient } from '@libsql/client/http';
+import { sqliteStore } from './store.js';
 import { installOAuth, WynncraftOAuthProvider } from './oauth.js';
 import type { Fetch } from './api.js';
 
@@ -39,13 +40,15 @@ export function createApp(
     (config.oauth
       ? new WynncraftOAuthProvider(
           config.oauth,
-          config.oauth.upstash
-            ? upstashStore(
-                config.oauth.upstash.url,
-                config.oauth.upstash.token,
-                config.oauth.encryptionKey,
-              )
-            : encryptedStore(config.oauth.redisUrl!, config.oauth.encryptionKey),
+          sqliteStore(
+            createClient({
+              ...config.oauth.database,
+              // Network SQLite can wait five seconds for a writer. Allow time for transport.
+              fetch: (request: Request) =>
+                fetch(request, { signal: AbortSignal.timeout(7000), redirect: 'error' }),
+            }),
+            config.oauth.encryptionKey,
+          ),
           dependencies.fetch,
         )
       : undefined);
@@ -114,8 +117,7 @@ export function createApp(
       });
       return;
     }
-    const token =
-      oauth && req.auth ? (await oauth.credential(req.auth.token)).upstreamToken : config.token;
+    const token = oauth && req.auth ? oauth.upstreamToken(req.auth) : config.token;
     const server = createMcpServer({
       ...(config.wynnventoryApiKey ? { wynnventoryApiKey: config.wynnventoryApiKey } : {}),
       ...(token ? { token } : {}),
