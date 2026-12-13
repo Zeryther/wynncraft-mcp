@@ -4,7 +4,7 @@ The owner authorized publication on 2026-10-28. The repository is now public, an
 
 ## Active configuration
 
-- CI checks Node 22 and 24, production compilation, formatting, real Redis integration, browser OAuth, and all dependencies for high/critical advisories.
+- CI checks Node 22 and 24, production compilation, formatting, SQLite integration, browser OAuth, and all dependencies for high/critical advisories.
 - `CI gate` fails if any required job fails, is skipped or is cancelled. It is the stable status used by branch rules.
 - All action references use full commit SHAs and checkout does not persist credentials. Actions policy permits only GitHub-owned actions, requires SHA pinning, defaults to read-only tokens and prohibits bot review approvals.
 - Dependabot vulnerability alerts, automated security updates, and weekly npm/Actions version updates.
@@ -42,4 +42,4 @@ gh api repos/Zeryther/wynncraft-mcp/rulesets
 gh api repos/Zeryther/wynncraft-mcp --jq '.security_and_analysis'
 ```
 
-No deployment credentials are needed in GitHub Actions. Configure Wynncraft and Upstash secrets in Gigadrive runtime variables, not repository files or PRs.
+No deployment credentials are needed in GitHub Actions. Configure Wynncraft and encryption secrets in Gigadrive runtime variables, not repository files or PRs.

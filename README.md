@@ -10,7 +10,7 @@ Player profiles and characters, guilds and territories, item and ingredient sear
 
 Transport: **Streamable HTTP** · Authentication: **Wynncraft OAuth**
 
-No clone, Node.js installation, API key, Upstash account or Wynncraft application setup is needed to use this hosted instance. Your MCP client opens a browser to sign in with Wynncraft, then asks you to approve the connection.
+No clone, Node.js installation, API key, database account or Wynncraft application setup is needed to use this hosted instance. Your MCP client opens a browser to sign in with Wynncraft, then asks you to approve the connection.
 
 ### Codex
 
@@ -42,7 +42,7 @@ You can also run `/mcp` inside Claude Code and choose the server's authenticatio
 
 Add a remote Streamable HTTP server using the endpoint above and complete OAuth when prompted. The client must support OAuth discovery, public dynamic client registration, PKCE S256 and resource indicators. Do not paste your Wynncraft application secret or account token into the client.
 
-Try asking: “Look up my linked Wynncraft profiles”, “Show the combat leaderboard”, or “Find legendary mage weapons around level 80”. Use a new chat or reconnect if your client has not refreshed its tools list. Access tokens last 24 hours; sign in again when the client requests it.
+Try asking: “Look up my linked Wynncraft profiles”, “Show the combat leaderboard”, or “Find legendary mage weapons around level 80”. Use a new chat or reconnect if your client has not refreshed its tools list. Access tokens last 24 hours. Clients that support OAuth refresh can renew them automatically.
 
 The hosted instance is a community service with no uptime guarantee. Data returned to your MCP client can enter its chat history and AI processing; review your client's privacy/retention settings before authorizing private character data. Hosting your own instance is covered below.
 
@@ -86,7 +86,7 @@ See [access/terms findings and alternative-source comparison](docs/market-data-s
 | Anonymous               | Default                                                                                              | None                    |
 | Public guest token      | `WYNNCRAFT_API_TOKEN` and `WYNNCRAFT_TOKEN_PUBLIC_MODE=true` after enabling Public Mode in Wynncraft | None                    |
 | Personal/private server | `WYNNCRAFT_API_TOKEN` and a random `MCP_API_KEY` of at least 32 characters                           | None                    |
-| Hosted per-user OAuth   | Wynncraft application, HTTPS public URL, encryption key, Upstash Redis over HTTPS                    | Encrypted OAuth records |
+| Hosted per-user OAuth   | Wynncraft application, HTTPS public URL, encryption key, Gigadrive Network SQLite                    | Encrypted OAuth records |
 
 A public-mode flag is an operator assertion: this server cannot verify that the Wynncraft token's Public Mode is enabled. Keep private tokens behind authentication. In API-key mode clients send `Authorization: Bearer <MCP_API_KEY>`; the key is not the Wynncraft token.
 
@@ -104,7 +104,7 @@ MCP HTTP traffic has a per-process limit of 180 requests per minute per IP, in a
 
 Each MCP POST creates a new server and transport. Responses are JSON, no session IDs are issued, and no sticky sessions or in-process game caches are used. GET subscriptions and DELETE sessions return 405. This is Streamable HTTP using its JSON response mode, not the legacy SSE transport.
 
-Anonymous and shared-token modes have no application storage. Hosted OAuth needs shared records to enforce one-time codes, consent and token revocation; every application instance remains disposable. A Gigadrive Redis sidecar is local to each Function copy and loses data with that copy, so it cannot provide the shared OAuth store for autoscaling.
+Anonymous and shared-token modes have no application storage. Hosted OAuth needs shared records to enforce one-time codes, consent and token revocation; every application instance remains disposable. Network provisions the shared SQLite database declared in `gigadrive.yaml` for each environment.
 
 ## Working with tools
 
@@ -131,7 +131,7 @@ Large results are bounded to 8 MiB upstream and 128 KiB per tool response. Use t
 3. Set runtime secrets through the Gigadrive console, CLI, or API. Do not put secrets in `gigadrive.yaml` or commit `.env.local`.
 4. Set `ALLOWED_ORIGINS` to a comma-separated list of browser client origins if needed; otherwise only `PUBLIC_URL` is allowed. Native clients without Origin are accepted. OAuth token/registration endpoints use the SDK's OAuth CORS handling.
 5. Run `gigadrive login`, then `gigadrive deploy` from this repository.
-6. For hosted OAuth, follow [OAuth setup](docs/oauth.md), including Upstash REST credentials.
+6. For hosted OAuth, follow [OAuth setup](docs/oauth.md), including the one-time sign-in when upgrading from Redis.
 7. Connect clients to `https://your-host/mcp`; verify `/healthz` and OAuth discovery if enabled.
 
 A production instance is already deployed on Gigadrive Network at [the hosted MCP endpoint](https://wynncraft-mcp.gigadrive.app/mcp). The steps above are for hosting your own instance, which needs its own Wynncraft application and runtime secrets. See the [Gigadrive Network documentation](https://docs.gigadrive.de) for platform setup and configuration.
@@ -155,7 +155,7 @@ The adversarial review used Claude Opus 5.5 via CLI. See [review and validation 
 
 ## Repository maintenance
 
-CI runs TypeScript/build checks on Node 22 and 24, real Redis tests, browser OAuth tests, and a dependency audit. Dependabot updates npm dependencies and pinned GitHub Actions weekly. CodeQL scans main, pull requests and the weekly schedule. Main is protected by an active ruleset requiring PRs, CI and CodeQL results. See [GitHub configuration](docs/github.md) for applied settings and the one-command public-repository setup.
+CI runs TypeScript/build checks on Node 22 and 24, SQLite integration tests, browser OAuth tests, and a dependency audit. Dependabot updates npm dependencies and pinned GitHub Actions weekly. CodeQL scans main, pull requests and the weekly schedule. Main is protected by an active ruleset requiring PRs, CI and CodeQL results. See [GitHub configuration](docs/github.md) for applied settings and the one-command public-repository setup.
 
 ## Sources
 

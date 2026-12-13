@@ -4,36 +4,14 @@ import request from 'supertest';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { WynncraftOAuthProvider } from '../src/oauth.js';
-import { opaque, digest, type Store } from '../src/store.js';
+import { createClient } from '@libsql/client';
+import { opaque, digest, sqliteStore } from '../src/store.js';
 
-function memoryStore(): Store {
-  const data = new Map<string, { value: unknown; expires: number }>();
-  const get = async <T>(key: string) => {
-    const item = data.get(key);
-    return item && item.expires > Date.now()
-      ? (JSON.parse(JSON.stringify(item.value)) as T)
-      : undefined;
-  };
-  return {
-    get,
-    async take<T>(key: string) {
-      const value = await get<T>(key);
-      data.delete(key);
-      return value;
-    },
-    async put(key, value, ttl) {
-      data.set(key, { value: JSON.parse(JSON.stringify(value)), expires: Date.now() + ttl * 1000 });
-    },
-    async delete(key) {
-      data.delete(key);
-    },
-  };
-}
 const host = { Host: 'mcp.example' };
 const resource = 'https://mcp.example/mcp';
 const redirect = 'https://client.example/callback';
 function setup() {
-  const store = memoryStore();
+  const store = sqliteStore(createClient({ url: ':memory:' }), opaque());
   const provider = new WynncraftOAuthProvider(
     {
       publicUrl: 'https://mcp.example',
@@ -334,7 +312,7 @@ test('OAuth discovery advertises only implemented grants and client authenticati
   const { app } = setup();
   const result = await request(app).get('/.well-known/oauth-authorization-server').set(host);
   assert.equal(result.status, 200);
-  assert.deepEqual(result.body.grant_types_supported, ['authorization_code']);
+  assert.deepEqual(result.body.grant_types_supported, ['authorization_code', 'refresh_token']);
   assert.deepEqual(result.body.token_endpoint_auth_methods_supported, ['none']);
   assert.deepEqual(result.body.revocation_endpoint_auth_methods_supported, ['none']);
   assert.deepEqual(result.body.code_challenge_methods_supported, ['S256']);
@@ -424,4 +402,73 @@ test('upstream token failures return an issuer-bound OAuth error to the client',
   assert.equal(destination.searchParams.get('state'), 'client-state');
   assert.equal(result.headers['cache-control'], 'no-store');
   assert.ok(!result.headers.location?.includes('private upstream detail'));
+});
+
+test('expired access refreshes without login, enforces bindings and detects replay', async (t) => {
+  const { app, provider, seen } = setup();
+  const client = await register(app),
+    other = await register(app);
+  const auth = await authorize(app, client);
+  const code = await consent(app, auth, await callback(app, auth, 'alice'));
+  const original = (await exchange(app, client, code, auth.verifier)).body;
+  const refresh = (token: string, extra: Record<string, string> = {}) =>
+    request(app)
+      .post('/token')
+      .set(host)
+      .type('form')
+      .send({ client_id: client, grant_type: 'refresh_token', refresh_token: token, ...extra });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 86401000);
+  await assert.rejects(provider.verifyAccessToken(original.access_token));
+  await refresh(original.refresh_token, { client_id: other }).expect(400);
+  await refresh(original.refresh_token, { resource: 'https://other.example/mcp' }).expect(400);
+  await refresh(original.refresh_token, { scope: 'write' }).expect(400);
+  await refresh(original.access_token).expect(400);
+  await refresh(original.refresh_token + 'x').expect(400);
+  const rotated = (
+    await refresh(original.refresh_token, { resource, scope: 'wynncraft:read' }).expect(200)
+  ).body;
+  assert.notEqual(rotated.refresh_token, original.refresh_token);
+  assert.ok(!JSON.stringify(rotated).includes('wynn-alice'));
+  await request(app)
+    .post('/mcp')
+    .set(host)
+    .set('Authorization', 'Bearer ' + rotated.access_token)
+    .set('Accept', 'application/json, text/event-stream')
+    .send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'wynncraft_classes_listClasses', arguments: {} },
+    })
+    .expect(200);
+  assert.deepEqual(seen, ['Bearer wynn-alice']);
+  const next = (await refresh(rotated.refresh_token).expect(200)).body;
+  await assert.rejects(provider.verifyAccessToken(rotated.access_token));
+  await refresh(original.refresh_token).expect(400);
+  await assert.rejects(provider.verifyAccessToken(next.access_token));
+  await refresh(next.refresh_token).expect(400);
+});
+
+test('revocation of either token stops refresh and access', async () => {
+  const { app, provider } = setup();
+  const client = await register(app);
+  for (const field of ['refresh_token', 'access_token']) {
+    const auth = await authorize(app, client);
+    const code = await consent(app, auth, await callback(app, auth, 'alice'));
+    const pair = (await exchange(app, client, code, auth.verifier)).body;
+    await request(app)
+      .post('/revoke')
+      .set(host)
+      .type('form')
+      .send({ client_id: client, token: pair[field] })
+      .expect(200);
+    await assert.rejects(provider.verifyAccessToken(pair.access_token));
+    await request(app)
+      .post('/token')
+      .set(host)
+      .type('form')
+      .send({ client_id: client, grant_type: 'refresh_token', refresh_token: pair.refresh_token })
+      .expect(400);
+  }
 });
