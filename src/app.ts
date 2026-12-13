@@ -43,8 +43,9 @@ export function createApp(
           sqliteStore(
             createClient({
               ...config.oauth.database,
+              // Network SQLite can wait five seconds for a writer. Allow time for transport.
               fetch: (request: Request) =>
-                fetch(request, { signal: AbortSignal.timeout(3000), redirect: 'error' }),
+                fetch(request, { signal: AbortSignal.timeout(7000), redirect: 'error' }),
             }),
             config.oauth.encryptionKey,
           ),

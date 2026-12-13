@@ -444,7 +444,7 @@ test('expired access refreshes without login, enforces bindings and detects repl
     .expect(200);
   assert.deepEqual(seen, ['Bearer wynn-alice']);
   const next = (await refresh(rotated.refresh_token).expect(200)).body;
-  await assert.rejects(provider.verifyAccessToken(rotated.access_token));
+  await provider.verifyAccessToken(rotated.access_token);
   await refresh(original.refresh_token).expect(400);
   await assert.rejects(provider.verifyAccessToken(next.access_token));
   await refresh(next.refresh_token).expect(400);
@@ -453,15 +453,24 @@ test('expired access refreshes without login, enforces bindings and detects repl
 test('revocation of either token stops refresh and access', async () => {
   const { app, provider } = setup();
   const client = await register(app);
-  for (const field of ['refresh_token', 'access_token']) {
+  for (const field of ['refresh_token', 'access_token', 'retryable_refresh']) {
     const auth = await authorize(app, client);
     const code = await consent(app, auth, await callback(app, auth, 'alice'));
     const pair = (await exchange(app, client, code, auth.verifier)).body;
+    const token = field === 'retryable_refresh' ? pair.refresh_token : pair[field];
+    if (field === 'retryable_refresh')
+      Object.assign(
+        pair,
+        await provider.exchangeRefreshToken(
+          (await provider.clientsStore.getClient(client))!,
+          token,
+        ),
+      );
     await request(app)
       .post('/revoke')
       .set(host)
       .type('form')
-      .send({ client_id: client, token: pair[field] })
+      .send({ client_id: client, token })
       .expect(200);
     await assert.rejects(provider.verifyAccessToken(pair.access_token));
     await request(app)
@@ -471,4 +480,29 @@ test('revocation of either token stops refresh and access', async () => {
       .send({ client_id: client, grant_type: 'refresh_token', refresh_token: pair.refresh_token })
       .expect(400);
   }
+});
+
+test('parallel refresh and lost responses return the same pair only during the retry window', async (t) => {
+  const { app, provider, store } = setup();
+  const client = await register(app);
+  const auth = await authorize(app, client);
+  const code = await consent(app, auth, await callback(app, auth, 'alice'));
+  const original = (await exchange(app, client, code, auth.verifier)).body;
+  const owner = (await provider.clientsStore.getClient(client))!;
+  const refresh = () => provider.exchangeRefreshToken(owner, original.refresh_token);
+  const now = Date.now();
+  let elapsed = 0;
+  t.mock.method(Date, 'now', () => now + elapsed);
+  const rotate = t.mock.method(store, 'rotate');
+  const [a, b] = await Promise.all([refresh(), refresh()]);
+  assert.equal(rotate.mock.callCount(), 2);
+  assert.deepEqual(a, b);
+  await provider.verifyAccessToken(original.access_token);
+  await provider.verifyAccessToken(a.access_token);
+  elapsed = 9000;
+  assert.deepEqual(await refresh(), { ...a, expires_in: 86400 - 9 });
+  elapsed = 10000;
+  await assert.rejects(refresh());
+  await assert.rejects(provider.verifyAccessToken(a.access_token));
+  await assert.rejects(provider.verifyAccessToken(original.access_token));
 });

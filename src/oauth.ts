@@ -50,7 +50,8 @@ type Credential = {
   upstreamToken: string;
   resource: string;
   expiresAt: number;
-  accessHash: string;
+  previousExpiry?: number;
+  retryUntil: number;
   seed: string;
   generation: number;
 };
@@ -59,6 +60,37 @@ const REFRESH_TTL = 15 * 24 * 60 * 60;
 function refreshToken(family: string, seed: string, generation: number) {
   const payload = family + '.' + generation;
   return payload + '.' + createHmac('sha256', seed).update(payload).digest('base64url');
+}
+// Domain separation keeps an access token distinct from a signed refresh token.
+// Derive the same pair on a short retry without persisting bearer tokens.
+function accessToken(family: string, seed: string, generation: number) {
+  return (
+    family +
+    '.' +
+    createHmac('sha256', seed)
+      .update('access:' + family + '.' + generation)
+      .digest('base64url')
+  );
+}
+function accessExpiry(token: string, credential: Credential) {
+  const family = token.split('.')[0]!;
+  if (matches(token, accessToken(family, credential.seed, credential.generation)))
+    return credential.expiresAt;
+  if (
+    credential.previousExpiry &&
+    matches(token, accessToken(family, credential.seed, credential.generation - 1))
+  )
+    return credential.previousExpiry;
+  return 0;
+}
+function tokenPair(family: string, credential: Credential): OAuthTokens {
+  return {
+    access_token: accessToken(family, credential.seed, credential.generation),
+    refresh_token: refreshToken(family, credential.seed, credential.generation),
+    token_type: 'Bearer',
+    expires_in: credential.expiresAt - Math.floor(Date.now() / 1000),
+    scope: 'wynncraft:read',
+  };
 }
 function matches(a: string, b: string) {
   const actual = Buffer.from(a),
@@ -323,29 +355,32 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
   private async issue(
     client: OAuthClientInformationFull,
     family: string,
-    grant: Omit<Credential, 'accessHash' | 'expiresAt'>,
+    grant: Omit<Credential, 'retryUntil' | 'expiresAt'>,
   ): Promise<OAuthTokens> {
     if (!(await this.store.touch(`client:${digest(client.client_id)}`, CLIENT_TTL)))
       throw new InvalidGrantError('Client expired');
-    const token = family + '.' + opaque();
     const credential: Credential = {
       ...grant,
-      accessHash: digest(token),
+      retryUntil: Date.now() + 10000,
       expiresAt: Math.floor(Date.now() / 1000) + TOKEN_TTL,
     };
     const id = 'family:' + digest(family);
     if (grant.generation === 0) await this.store.put(id, credential, REFRESH_TTL);
     else if (!(await this.store.rotate(id, grant.generation - 1, credential, REFRESH_TTL))) {
-      await this.store.delete(id);
-      throw new InvalidGrantError('Refresh token already used or revoked');
+      // A parallel request may have won. Only return the committed replacement.
+      const current = await this.store.get<Credential>(id);
+      if (!current || current.seed !== grant.seed)
+        throw new InvalidGrantError('Refresh token revoked');
+      return this.retryRefresh(family, current, grant.generation - 1);
     }
-    return {
-      access_token: token,
-      refresh_token: refreshToken(family, credential.seed, credential.generation),
-      token_type: 'Bearer',
-      expires_in: TOKEN_TTL,
-      scope: 'wynncraft:read',
-    };
+    return tokenPair(family, credential);
+  }
+
+  private async retryRefresh(family: string, current: Credential, generation: number) {
+    if (generation === current.generation - 1 && Date.now() < current.retryUntil)
+      return tokenPair(family, current);
+    await this.store.delete('family:' + digest(family));
+    throw new InvalidGrantError('Refresh token already used');
   }
 
   async exchangeRefreshToken(
@@ -369,12 +404,13 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
       !matches(token, refreshToken(family, credential.seed, generation))
     )
       throw new InvalidGrantError('Invalid refresh token');
-    if (generation !== credential.generation) {
-      // A valid older signature proves replay. Random input must never revoke a grant.
-      await this.store.delete(id);
-      throw new InvalidGrantError('Refresh token already used');
-    }
-    return this.issue(client, family, { ...credential, generation: generation + 1 });
+    if (generation !== credential.generation)
+      return this.retryRefresh(family, credential, generation);
+    return this.issue(client, family, {
+      ...credential,
+      previousExpiry: credential.expiresAt,
+      generation: generation + 1,
+    });
   }
 
   private readonly verified = new WeakMap<AuthInfo, string>();
@@ -386,18 +422,15 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const credential = await this.store.get<Credential>('family:' + digest(token.split('.')[0]!));
-    if (
-      !credential ||
-      credential.resource !== this.resource ||
-      credential.expiresAt <= Date.now() / 1000 ||
-      !matches(credential.accessHash, digest(token))
-    )
+    if (!credential || credential.resource !== this.resource)
       throw new InvalidTokenError('Token invalid or expired');
+    const expiresAt = accessExpiry(token, credential);
+    if (expiresAt <= Date.now() / 1000) throw new InvalidTokenError('Token invalid or expired');
     const auth = {
       token,
       clientId: credential.clientId,
       scopes: ['wynncraft:read'],
-      expiresAt: credential.expiresAt,
+      expiresAt,
       resource: new URL(credential.resource),
     };
     this.verified.set(auth, credential.upstreamToken);
@@ -410,8 +443,11 @@ export class WynncraftOAuthProvider implements OAuthServerProvider {
     if (
       credential?.clientId === client.client_id &&
       credential.resource === this.resource &&
-      (matches(credential.accessHash, digest(request.token)) ||
-        matches(request.token, refreshToken(family, credential.seed, credential.generation)))
+      (accessExpiry(request.token, credential) > Date.now() / 1000 ||
+        matches(request.token, refreshToken(family, credential.seed, credential.generation)) ||
+        (credential.generation > 0 &&
+          Date.now() < credential.retryUntil &&
+          matches(request.token, refreshToken(family, credential.seed, credential.generation - 1))))
     )
       await this.store.delete(id);
   }
